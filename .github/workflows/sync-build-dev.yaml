@@ -1,0 +1,467 @@
+# =============================================================================
+# 每日同步 Upstream 并构建 Docker 镜像
+# - Upstream 检查 / 强制构建
+# - 安全同步（保留本仓库 .github/workflows）
+# - 版本读取 web/src/version.ts → 始终为 dev（防上游改代码忘改版本号）
+# - 标签：v0.4.2-dev-<sha> | dev（永远最新）| latest（同 dev）
+# - Buildx + provenance=false + sbom=false
+# - GHCR 清理 + Summary
+# =============================================================================
+
+name: Daily Sync Upstream & Build Docker
+
+on:
+  schedule:
+    # 每天 UTC 02:00（北京时间 10:00）
+    - cron: "0 2 * * *"
+
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: "强制构建（忽略 upstream 是否有更新）"
+        type: boolean
+        required: false
+        default: false
+      sync_upstream:
+        description: "执行安全同步（拉取 upstream，保留本仓库 workflows）"
+        type: boolean
+        required: false
+        default: true
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  # 镜像名：ghcr.io/<owner>/litepan-unofficial
+  IMAGE: ghcr.io/${{ github.repository_owner }}/litepan-unofficial
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: daily-sync-build
+  cancel-in-progress: true
+
+jobs:
+  # =========================================================
+  # 1️⃣ CHECK UPSTREAM
+  # =========================================================
+  check:
+    name: Upstream 检查
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      behind: ${{ steps.check.outputs.behind }}
+      upstream_sha: ${{ steps.check.outputs.upstream_sha }}
+
+    steps:
+      - name: 检出本仓库
+        uses: actions/checkout@v7
+        with:
+          token: ${{ secrets.GH_PAT }}
+          fetch-depth: 0
+
+      - name: 拉取 upstream
+        run: |
+          set -euo pipefail
+
+          git remote add upstream https://github.com/Ponphil/LitePan.git || true
+          git fetch upstream main --tags
+
+      - name: 检查是否落后于 upstream
+        id: check
+        run: |
+          set -euo pipefail
+
+          UPSTREAM_SHA=$(git rev-parse upstream/main)
+          BEHIND=$(git rev-list --count HEAD..upstream/main)
+          FORCE="${{ github.event.inputs.force_build || 'false' }}"
+
+          echo "upstream_sha=${UPSTREAM_SHA}" >> "$GITHUB_OUTPUT"
+          echo "behind=${BEHIND}" >> "$GITHUB_OUTPUT"
+
+          echo "BEHIND=${BEHIND}"
+          echo "FORCE=${FORCE}"
+          echo "UPSTREAM_SHA=${UPSTREAM_SHA}"
+
+          if [ "${BEHIND}" -gt 0 ] || [ "${FORCE}" = "true" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "✅ 需要构建（落后 ${BEHIND} 个提交 / 强制=${FORCE}）"
+          else
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "⏭️ 无需构建（已与 upstream 同步且未强制）"
+          fi
+
+  # =========================================================
+  # 2️⃣ SAFE SYNC（可选，保留 .github/workflows）
+  # =========================================================
+  sync:
+    name: 安全同步
+    needs: check
+
+    # 仅当需要构建，且（定时任务 或 手动勾选同步）时执行
+    if: >
+      needs.check.outputs.should_build == 'true' &&
+      (
+        github.event_name == 'schedule' ||
+        (github.event_name == 'workflow_dispatch' && inputs.sync_upstream == true)
+      )
+
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 检出本仓库
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GH_PAT }}
+          fetch-depth: 0
+
+      - name: 拉取 upstream
+        run: |
+          set -euo pipefail
+
+          git remote add upstream https://github.com/Ponphil/LitePan.git || true
+          git fetch upstream main --tags
+
+      - name: 安全同步（无条件跟随 upstream，保留本仓库 workflows）
+        run: |
+          set -euo pipefail
+
+          BEHIND=$(git rev-list --count HEAD..upstream/main)
+
+          if [ "${BEHIND}" -eq 0 ]; then
+            echo "已与 upstream 一致，跳过同步"
+            exit 0
+          fi
+
+          # =====================================================
+          # 备份本仓库自己的 workflows
+          #
+          # upstream 是源码唯一来源，但本仓库自己的 GitHub
+          # Actions 不属于 upstream 源码，需要在同步后恢复。
+          # =====================================================
+          BACKUP_DIR=$(mktemp -d)
+
+          if [ -d .github/workflows ]; then
+            cp -a .github/workflows "${BACKUP_DIR}/"
+            echo "📦 已备份 .github/workflows"
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # =====================================================
+          # 关键：
+          # 不再 merge upstream/main。
+          #
+          # upstream/main 是源码唯一真相，直接让当前工作树
+          # 回到 upstream/main，彻底避免 merge conflict。
+          # =====================================================
+          echo "🔄 使用 upstream/main 覆盖当前源码"
+
+          git reset --hard upstream/main
+
+          echo "📌 同步后的 upstream SHA："
+          git rev-parse HEAD
+
+          # =====================================================
+          # 恢复本仓库自己的 workflows
+          # =====================================================
+          if [ -d "${BACKUP_DIR}/workflows" ]; then
+            mkdir -p .github
+
+            rm -rf .github/workflows
+            cp -a "${BACKUP_DIR}/workflows" .github/
+
+            echo "📦 已恢复本仓库 .github/workflows"
+          fi
+
+          # =====================================================
+          # 提交最终状态：
+          #
+          # upstream 最新源码
+          # +
+          # 本仓库自己的 workflows
+          # =====================================================
+          git add -A
+
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: sync upstream/main"
+            echo "✅ 已创建同步提交"
+          else
+            echo "ℹ️ 恢复 workflows 后没有额外变化"
+          fi
+
+          # =====================================================
+          # 推送最终同步结果
+          #
+          # 由于当前分支经过 reset 到 upstream/main，
+          # 这里使用 force-with-lease，避免普通 push 因历史
+          # 不同而失败。
+          # =====================================================
+          git push origin HEAD:${{ github.ref_name }} --force-with-lease
+
+          echo "✅ upstream 同步完成"
+          echo "📌 当前 HEAD: $(git rev-parse HEAD)"
+          echo "📌 当前短 SHA: $(git rev-parse --short=7 HEAD)"
+
+  # =========================================================
+  # 3️⃣ BUILD（始终 dev）
+  # =========================================================
+  build:
+    name: Buildx 构建与推送
+    needs: [check, sync]
+
+    # sync 可能被跳过，用 always() 判断 check 结果
+    if: |
+      always() &&
+      needs.check.outputs.should_build == 'true' &&
+      (needs.sync.result == 'success' || needs.sync.result == 'skipped')
+
+    runs-on: ubuntu-latest
+
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GH_PAT }}
+          fetch-depth: 0
+
+      # -----------------------------------------------------
+      # 关键：必须拉到 sync 推送后的最新提交
+      # workflow 触发时的 github.sha 不会随 sync job 的 push 更新；
+      # 若不 reset，会用旧代码构建，却打上新的 upstream SHA 标签，
+      # 导致多个 v0.4.2-dev-* 指向同一 digest。
+      # -----------------------------------------------------
+      - name: 切换到同步后的最新代码
+        run: |
+          set -euo pipefail
+
+          git fetch origin "${{ github.ref_name }}"
+          git reset --hard "origin/${{ github.ref_name }}"
+
+          echo "当前 HEAD: $(git rev-parse HEAD)"
+          echo "当前短 SHA: $(git rev-parse --short=7 HEAD)"
+
+      - name: 拉取 upstream（仅用于对照日志）
+        run: |
+          set -euo pipefail
+
+          git remote add upstream https://github.com/Ponphil/LitePan.git || true
+          git fetch upstream main --tags
+
+          echo "HEAD:          $(git rev-parse HEAD)"
+          echo "upstream/main: $(git rev-parse upstream/main)"
+
+      # -----------------------------------------------------
+      # 从 web/src/version.ts 读取版本 → 始终生成 dev 标签
+      # SHA 使用「实际参与构建的 HEAD」，与镜像内容一一对应
+      # -----------------------------------------------------
+      - name: 生成 dev 版本号
+        id: version
+        run: |
+          set -euo pipefail
+
+          VERSION_FILE="web/src/version.ts"
+
+          if [ ! -f "${VERSION_FILE}" ]; then
+            echo "❌ 未找到 ${VERSION_FILE}"
+            exit 1
+          fi
+
+          # 提取 APP_VERSION，例如：v0.4.1 Beta
+          RAW=$(grep -E 'export const APP_VERSION\s*=' "${VERSION_FILE}" \
+            | head -1 \
+            | sed -E "s/.*['\"]([^'\"]+)['\"].*/\1/")
+
+          echo "原始版本（version.ts）: ${RAW}"
+
+          # 去掉 Beta/空格等，只保留数字版本：v0.4.1 Beta → 0.4.1
+          BASE=$(echo "${RAW}" \
+            | tr '[:upper:]' '[:lower:]' \
+            | sed -E 's/^v//; s/[[:space:]]*beta.*//; s/[[:space:]]+/-/g; s/-+/-/g; s/-$//' \
+            | sed -E 's/[^0-9.].*$//' \
+            | sed -E 's/\.$//')
+
+          MAJOR=$(echo "${BASE}" | cut -d. -f1)
+          MINOR=$(echo "${BASE}" | cut -d. -f2)
+          PATCH=$(echo "${BASE}" | cut -d. -f3)
+
+          PATCH=${PATCH:-0}
+          MAJOR=${MAJOR:-0}
+          MINOR=${MINOR:-0}
+
+          # 下一 patch，避免与 version.ts 声明版本撞车
+          NEXT_PATCH=$((PATCH + 1))
+
+          # 使用实际构建的 HEAD 短 SHA（同步后应等于 upstream/main）
+          BUILD_SHA=$(git rev-parse HEAD)
+          SHORT_SHA=$(echo "${BUILD_SHA}" | cut -c1-7)
+
+          # 始终为 dev：v0.4.2-dev-a1b2c3d
+          VERSION="v${MAJOR}.${MINOR}.${NEXT_PATCH}-dev-${SHORT_SHA}"
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "base=${BASE}" >> "$GITHUB_OUTPUT"
+          echo "build_sha=${BUILD_SHA}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+          echo "📌 version.ts 声明: ${RAW}"
+          echo "📌 解析 base: ${BASE}"
+          echo "📌 生成 dev 标签: ${VERSION}"
+          echo "📌 构建用 HEAD: ${BUILD_SHA}"
+
+      # -----------------------------------------------------
+      # Summary
+      # -----------------------------------------------------
+      - name: 构建摘要（预览）
+        run: |
+          {
+            echo "## 🐳 Build Result"
+            echo ""
+            echo "| 项目 | 值 |"
+            echo "|------|-----|"
+            echo "| **Mode** | \`dev\`（仅 dev，不用 beta） |"
+            echo "| **Version** | \`${{ steps.version.outputs.version }}\` |"
+            echo "| **镜像** | \`${{ env.IMAGE }}\` |"
+            echo "| **provenance** | false |"
+            echo "| **sbom** | false |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # -----------------------------------------------------
+      # Docker Buildx
+      # -----------------------------------------------------
+      - name: 🔧 检查并临时修复缺失驱动
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ -f "drivers/all.go" ] && [ ! -d "drivers/115" ]; then
+            if grep -q '"litepan/drivers/115"' drivers/all.go; then
+              echo "⚠️ 上游源码引用了不存在的 drivers/115"
+              echo "⚠️ 临时移除，仅用于本次 Docker 构建"
+
+              sed -i '/_ "litepan\/drivers\/115"/d' drivers/all.go
+
+              echo "### ⚠️ Build Compatibility Patch" >> "$GITHUB_STEP_SUMMARY"
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+              echo "上游 \`drivers/all.go\` 引用了不存在的 \`drivers/115\`。" >> "$GITHUB_STEP_SUMMARY"
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+              echo "本次仅在 GitHub Actions 工作目录临时移除该引用，**不会提交或推送到 Fork**。" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+
+          echo "当前 drivers："
+          find drivers -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort
+
+          echo
+          echo "检查 drivers/all.go："
+          grep 'litepan/drivers/' drivers/all.go || true
+
+      - name: 设置 QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: 设置 Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: 登录 GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GH_PAT }}
+
+      - name: 修复 Go 构建环境（Fuse）
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fuse3 libfuse2 libfuse-dev
+
+      - name: 构建并推送
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          platforms: linux/amd64,linux/arm64
+          provenance: false
+          sbom: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+          # 具体 dev 版本 + 浮动标签 dev
+          tags: |
+            ${{ env.IMAGE }}:${{ steps.version.outputs.version }}
+            ${{ env.IMAGE }}:dev
+
+      # -----------------------------------------------------
+      # latest 跟随 dev（无 beta 策略）
+      # -----------------------------------------------------
+      - name: 更新 latest（跟随 dev）
+        run: |
+          set -euo pipefail
+
+          docker buildx imagetools create \
+            "${{ env.IMAGE }}:${{ steps.version.outputs.version }}" \
+            --tag "${{ env.IMAGE }}:latest"
+
+          echo "✅ latest → ${{ steps.version.outputs.version }}"
+
+      - name: 写入最终摘要
+        run: |
+          {
+            echo ""
+            echo "### 推送的标签"
+            echo "- \`${{ env.IMAGE }}:${{ steps.version.outputs.version }}\` （不可变，带 SHA）"
+            echo "- \`${{ env.IMAGE }}:dev\` （永远指向最新 dev）"
+            echo "- \`${{ env.IMAGE }}:latest\` （与 dev 相同）"
+            echo ""
+            echo "### 说明"
+            echo "版本号由 \`web/src/version.ts\` 的 patch+1 生成，并附带 upstream 短 SHA。"
+            echo "即使上游改了代码却忘记改版本号，镜像标签也会因 SHA 不同而区分开。"
+            echo ""
+            echo "### 拉取示例"
+            echo '```bash'
+            echo "docker pull ${{ env.IMAGE }}:latest"
+            echo "docker pull ${{ env.IMAGE }}:dev"
+            echo "docker pull ${{ env.IMAGE }}:${{ steps.version.outputs.version }}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # =========================================================
+  # 4️⃣ GHCR CLEANUP
+  # =========================================================
+  cleanup:
+    name: GHCR 清理
+    needs: build
+
+    if: needs.build.result == 'success'
+
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 清理旧镜像
+        uses: dataaxiom/ghcr-cleanup-action@v1
+        with:
+          package: litepan-unofficial
+          owner: ${{ github.repository_owner }}
+
+          # 永不删除：latest、dev；具体 v*-dev-* 由时间与数量策略清理
+          exclude-tags: "^(latest|dev)$"
+
+          # 删除超过 14 天的旧 dev-sha 版本
+          older-than: "14 days"
+
+          keep-n-most-recent: 20
+          delete-untagged: true
+          token: ${{ secrets.GH_PAT }}
+
+      - name: 清理摘要
+        run: |
+          {
+            echo ""
+            echo "## 🧹 GHCR 清理"
+            echo "- 保留：\`latest\` / \`dev\`"
+            echo "- 删除：超过 14 天的旧 \`v*-dev-*\`、无标签镜像"
+            echo "- 最多保留 20 个近期版本"
+          } >> "$GITHUB_STEP_SUMMARY"
